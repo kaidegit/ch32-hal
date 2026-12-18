@@ -94,6 +94,31 @@ pub(super) async fn read_packet<T: Instance>(
             }
             let config = endpoint.config.unwrap();
             let bulk = index > 0 && config.info.ep_type == embassy_usb_driver::EndpointType::Bulk;
+            if bulk {
+                if endpoint.rx_queue_count == 0 {
+                    regs.control(index, false)
+                        .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
+                    return Poll::Pending;
+                }
+                let packet = endpoint.rx_queue_read;
+                let length = usize::from(endpoint.rx_queue_lengths[usize::from(packet)]);
+                let result = if length > buffer.len() || length > usize::from(config.buffer.size) {
+                    Err(EndpointError::BufferOverflow)
+                } else {
+                    unsafe { config.packet_buffer(packet).read(&mut buffer[..length]) };
+                    Ok(length)
+                };
+                endpoint.rx_queue_read = (packet + 1) % config.queue_packets;
+                let was_full = endpoint.rx_queue_count == config.queue_packets;
+                endpoint.rx_queue_count -= 1;
+                if was_full {
+                    regs.dma(index, false)
+                        .write_value(config.packet_buffer(endpoint.rx_queue_write).address as u32);
+                    regs.control(index, false)
+                        .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
+                }
+                return Poll::Ready(result);
+            }
             if !endpoint.rx_ready {
                 // Preserve hardware TOG and the write-zero-to-clear status flags.
                 // Only RES changes when the consumer re-arms the OUT endpoint.
@@ -148,11 +173,30 @@ pub(super) async fn write_packet<T: Instance>(
                 endpoint.overflow = false;
                 return Poll::Ready(Err(EndpointError::BufferOverflow));
             }
+            let config = endpoint.config.unwrap();
+            let bulk = index > 0 && config.info.ep_type == embassy_usb_driver::EndpointType::Bulk;
+            if bulk {
+                if endpoint.tx_queue_count == config.queue_packets {
+                    return Poll::Pending;
+                }
+                let packet = endpoint.tx_queue_write;
+                unsafe { config.packet_buffer(packet).write(buffer) };
+                endpoint.tx_queue_lengths[usize::from(packet)] = buffer.len() as u16;
+                endpoint.tx_queue_write = (packet + 1) % config.queue_packets;
+                endpoint.tx_queue_count += 1;
+                if endpoint.tx_queue_count == 1 {
+                    regs.dma(index, true)
+                        .write_value(config.packet_buffer(packet).address as u32);
+                    regs.tx_length(index).write_value(buffer.len() as u16);
+                    regs.control(index, true)
+                        .modify(|value| *value = (*value & 0x0c) | ACK | PRESERVE_FLAGS);
+                }
+                return Poll::Ready(Ok(()));
+            }
             if !submitted {
                 if endpoint.tx_busy {
                     return Poll::Pending;
                 }
-                let config = endpoint.config.unwrap();
                 if buffer.len() > usize::from(config.info.max_packet_size) {
                     return Poll::Ready(Err(EndpointError::BufferOverflow));
                 }

@@ -7,9 +7,9 @@
 //! DMA never accesses a caller's temporary read/write slice. Canceling an IN
 //! write may leave its owned packet queued until the host consumes it or the
 //! endpoint is disabled. A subsequent write drains that packet before reuse.
-//! Bulk OUT uses one pending packet per endpoint and stays at NAK until the
-//! consumer requests another packet. The DMA buffer is copied directly into
-//! the caller's read buffer; there is no additional IRQ copy or backup buffer.
+//! Bulk endpoints use a configurable DMA packet ring. The interrupt reloads
+//! the next packet immediately; task-level copies and scheduling only apply
+//! backpressure when the ring is empty (IN) or full (OUT).
 //!
 //! Configure the shared 480 MHz USBHS PLL through RCC before constructing the
 //! driver. Full speed is the default. High-speed descriptors and full-speed
@@ -63,15 +63,21 @@ const SUSPEND: u8 = 2;
 const RESUME: u8 = 4;
 const POWER: u8 = 8;
 const INTERRUPTS: u8 = 0xd7;
+const MAX_BULK_QUEUE_PACKETS: usize = 16;
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Config {
     pub speed: Speed,
+    /// DMA packet slots per bulk endpoint, in each direction (1–16).
+    pub bulk_queue_packets: u8,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { speed: Speed::Full }
+        Self {
+            speed: Speed::Full,
+            bulk_queue_packets: 1,
+        }
     }
 }
 
@@ -106,6 +112,16 @@ impl Buffer {
 struct EndpointConfig {
     info: EndpointInfo,
     buffer: Buffer,
+    queue_packets: u8,
+}
+
+impl EndpointConfig {
+    fn packet_buffer(self, packet: u8) -> Buffer {
+        Buffer {
+            address: self.buffer.address + usize::from(packet) * usize::from(self.buffer.size),
+            size: self.buffer.size,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,8 +132,16 @@ struct EndpointState {
     generation: u32,
     rx_ready: bool,
     rx_length: u16,
+    rx_queue_lengths: [u16; MAX_BULK_QUEUE_PACKETS],
+    rx_queue_read: u8,
+    rx_queue_write: u8,
+    rx_queue_count: u8,
     tx_busy: bool,
     tx_done: bool,
+    tx_queue_lengths: [u16; MAX_BULK_QUEUE_PACKETS],
+    tx_queue_read: u8,
+    tx_queue_write: u8,
+    tx_queue_count: u8,
     overflow: bool,
 }
 
@@ -130,8 +154,16 @@ impl EndpointState {
             generation: 0,
             rx_ready: false,
             rx_length: 0,
+            rx_queue_lengths: [0; MAX_BULK_QUEUE_PACKETS],
+            rx_queue_read: 0,
+            rx_queue_write: 0,
+            rx_queue_count: 0,
             tx_busy: false,
             tx_done: false,
+            tx_queue_lengths: [0; MAX_BULK_QUEUE_PACKETS],
+            tx_queue_read: 0,
+            tx_queue_write: 0,
+            tx_queue_count: 0,
             overflow: false,
         }
     }
@@ -304,10 +336,21 @@ impl<'d, T: Instance> Driver<'d, T> {
                         .is_none_or(|other| other.info.max_packet_size == max_packet_size)
             })
             .ok_or(EndpointAllocError)?;
+        let queue_packets = if ep_type == EndpointType::Bulk {
+            if self.config.bulk_queue_packets == 0
+                || usize::from(self.config.bulk_queue_packets) > MAX_BULK_QUEUE_PACKETS
+            {
+                return Err(EndpointAllocError);
+            }
+            self.config.bulk_queue_packets
+        } else {
+            1
+        };
         let start = (self.used + 3) & !3;
-        let end = start
-            .checked_add(usize::from(max_packet_size))
+        let allocation = usize::from(max_packet_size)
+            .checked_mul(usize::from(queue_packets))
             .ok_or(EndpointAllocError)?;
+        let end = start.checked_add(allocation).ok_or(EndpointAllocError)?;
         if end > self.capacity {
             return Err(EndpointAllocError);
         }
@@ -324,6 +367,7 @@ impl<'d, T: Instance> Driver<'d, T> {
                 address: self.memory + start,
                 size: max_packet_size,
             },
+            queue_packets,
         });
         self.used = end;
         Ok(Endpoint::new(info))
@@ -368,6 +412,7 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
                     address: self.memory,
                     size: 64,
                 },
+                queue_packets: 1,
             });
         }
         T::state().inner.lock(|inner| {
@@ -630,7 +675,12 @@ fn change_endpoint<T: Instance>(address: EndpointAddress, enabled: bool, stalled
         regs.control(index, incoming)
             .write_value(if !enabled || incoming { NAK } else { ACK });
         if enabled {
-            if !incoming && endpoint.config.is_some_and(|c| c.info.ep_type == EndpointType::Bulk) {
+            let config = endpoint.config.unwrap();
+            regs.dma(index, incoming).write_value(config.buffer.address as u32);
+            if incoming {
+                regs.tx_length(index).write_value(0);
+            }
+            if !incoming && config.info.ep_type == EndpointType::Bulk {
                 regs.rx_auto_toggle().modify(|mask| *mask |= 1 << index);
             }
             regs.enables(incoming).modify(|value| *value |= 1 << index);
@@ -728,35 +778,63 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                             *value = (*value & !(DONE | 0x03)) | if endpoint.stalled { STALL } else { NAK };
                         });
                     } else if incoming {
-                        let iso = endpoint.config.unwrap().info.ep_type == EndpointType::Isochronous;
-                        if endpoint.tx_busy {
-                            endpoint.tx_busy = false;
-                            endpoint.tx_done = true;
+                        let config = endpoint.config.unwrap();
+                        let bulk = config.info.ep_type == EndpointType::Bulk;
+                        if bulk {
+                            if endpoint.tx_queue_count != 0 {
+                                endpoint.tx_queue_read =
+                                    (endpoint.tx_queue_read + 1) % config.queue_packets;
+                                endpoint.tx_queue_count -= 1;
+                            }
+                            let ready = endpoint.tx_queue_count != 0;
+                            let toggle = (control ^ 4) & 0x0c;
+                            ctrl.write_value(toggle | NAK);
+                            if ready {
+                                let packet = endpoint.tx_queue_read;
+                                regs.dma(index, true)
+                                    .write_value(config.packet_buffer(packet).address as u32);
+                                regs.tx_length(index).write_value(
+                                    endpoint.tx_queue_lengths[usize::from(packet)],
+                                );
+                                ctrl.write_value(toggle | ACK);
+                            }
+                        } else {
+                            let iso = config.info.ep_type == EndpointType::Isochronous;
+                            if endpoint.tx_busy {
+                                endpoint.tx_busy = false;
+                                endpoint.tx_done = true;
+                            }
+                            ctrl.write_value(if iso { 0 } else { (control ^ 4) & 0x0c });
                         }
-                        ctrl.write_value(if iso { 0 } else { (control ^ 4) & 0x0c });
                     } else {
                         let config = endpoint.config.unwrap();
                         let bulk = config.info.ep_type == EndpointType::Bulk;
                         let iso = config.info.ep_type == EndpointType::Isochronous;
                         if bulk {
-                            // Close reception before clearing DONE, so the single DMA
-                            // buffer cannot be reused between the two register writes.
-                            // DONE/NAK_ACT are write-zero-to-clear; preserve both while
-                            // changing only RES, then acknowledge DONE separately.
+                            // Keep OUT at NAK until the completed slot is queued and
+                            // the next free DMA slot has been installed.
                             ctrl.modify(|value| *value = (*value & !0x03) | NAK | PRESERVE_FLAGS);
                             ctrl.modify(|value| *value &= !DONE);
                             if control & 0x10 != 0 {
                                 let length = regs.rx_length(index).read();
-                                if endpoint.rx_ready || length > config.buffer.size {
+                                if endpoint.rx_queue_count == config.queue_packets
+                                    || length > config.buffer.size
+                                {
                                     endpoint.overflow = true;
                                 } else {
-                                    endpoint.rx_length = length;
-                                    endpoint.rx_ready = true;
+                                    let packet = endpoint.rx_queue_write;
+                                    endpoint.rx_queue_lengths[usize::from(packet)] = length;
+                                    endpoint.rx_queue_write = (packet + 1) % config.queue_packets;
+                                    endpoint.rx_queue_count += 1;
                                 }
-                            } else if !endpoint.rx_ready && !endpoint.overflow {
-                                // Re-read CTRL after clearing DONE. Automatic TOG is
-                                // hardware-owned; only change the response field.
-                                ctrl.modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
+                            }
+                            if !endpoint.overflow && endpoint.rx_queue_count < config.queue_packets {
+                                regs.dma(index, false).write_value(
+                                    config.packet_buffer(endpoint.rx_queue_write).address as u32,
+                                );
+                                ctrl.modify(|value| {
+                                    *value = (*value & !0x03) | ACK | PRESERVE_FLAGS
+                                });
                             }
                         } else if control & 0x10 != 0 || iso {
                             endpoint.rx_length = regs.rx_length(index).read();
