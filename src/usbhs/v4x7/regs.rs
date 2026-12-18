@@ -70,6 +70,10 @@ impl Registers {
         Self::reg(self.dev().uep_r_tog_auto().as_ptr().cast())
     }
 
+    pub fn rx_res_mode(self) -> Reg<u8, RW> {
+        Self::reg(self.dev().uep_r_res_mode().as_ptr().cast())
+    }
+
     pub fn initialize(self) {
         let dev = self.dev();
         self.enables(true).write_value(0);

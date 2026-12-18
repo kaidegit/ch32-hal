@@ -618,8 +618,14 @@ fn set_endpoint_stalled<T: Instance>(address: EndpointAddress, stalled: bool) {
         endpoint.generation = endpoint.generation.wrapping_add(1);
         endpoint.stalled = stalled;
         endpoint.rx_ready = false;
+        endpoint.rx_queue_read = 0;
+        endpoint.rx_queue_write = 0;
+        endpoint.rx_queue_count = 0;
         endpoint.tx_busy = false;
         endpoint.tx_done = false;
+        endpoint.tx_queue_read = 0;
+        endpoint.tx_queue_write = 0;
+        endpoint.tx_queue_count = 0;
         endpoint.overflow = false;
         let regs = Registers(T::REGS);
         let auto = !incoming && endpoint.config.is_some_and(|c| c.info.ep_type == EndpointType::Bulk);
@@ -668,6 +674,7 @@ fn change_endpoint<T: Instance>(address: EndpointAddress, enabled: bool, stalled
         if !incoming {
             // In manual mode the PID stays writable while the endpoint is disabled.
             regs.rx_auto_toggle().modify(|mask| *mask &= !(1 << index));
+            regs.rx_res_mode().modify(|mask| *mask &= !(1 << index));
         }
         endpoint.invalidate();
         endpoint.enabled = enabled;
@@ -682,6 +689,12 @@ fn change_endpoint<T: Instance>(address: EndpointAddress, enabled: bool, stalled
             }
             if !incoming && config.info.ep_type == EndpointType::Bulk {
                 regs.rx_auto_toggle().modify(|mask| *mask |= 1 << index);
+                // High-speed bulk OUT must answer accepted data packets with NYET so
+                // the host uses PING handshaking instead of streaming a second packet
+                // into the previous DMA slot before the ISR updates UEPn_RX_DMA.
+                if config.info.max_packet_size == 512 && config.queue_packets > 1 {
+                    regs.rx_res_mode().modify(|mask| *mask |= 1 << index);
+                }
             }
             regs.enables(incoming).modify(|value| *value |= 1 << index);
         }
@@ -694,6 +707,7 @@ fn reset_endpoints<T: Instance>(inner: &mut Inner) {
     regs.enables(true).write_value(1);
     regs.enables(false).write_value(1);
     regs.rx_auto_toggle().write_value(0);
+    regs.rx_res_mode().write_value(0);
     T::REGS.usb_dev_ad().write_value(pac::usbhs::regs::UsbDevAd(0));
     inner.setup = None;
     inner.suspended = false;
@@ -745,15 +759,19 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                 }
                 wake = u16::MAX;
             }
-            if flags & 0x10 != 0 {
+            while T::REGS.usb_int_fg().read().0 & 0x10 != 0 {
                 // INT_ST identifies the transaction owning this DONE flag.
-                // Leave the handshake on every other endpoint untouched.
+                // Drain every completed endpoint in one ISR pass so bulk OUT
+                // switches its DMA slot without waiting behind an IN return.
                 let transaction = T::REGS.usb_int_st().read().0;
                 let index = usize::from(transaction & 7);
                 let incoming = transaction & 0x10 != 0;
                 let ctrl = regs.control(index, incoming);
                 let control = ctrl.read();
-                if control & DONE != 0 {
+                if control & DONE == 0 {
+                    break;
+                }
+                {
                     let endpoint = &mut inner.endpoints[slot(index, incoming)];
                     if index == 0 && !incoming && control & 8 != 0 {
                         let mut bytes = [0; 8];
@@ -779,8 +797,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                         });
                     } else if incoming {
                         let config = endpoint.config.unwrap();
-                        let bulk = config.info.ep_type == EndpointType::Bulk;
-                        if bulk {
+                        let bulk_ring = config.info.ep_type == EndpointType::Bulk
+                            && config.queue_packets > 1;
+                        if bulk_ring {
                             if endpoint.tx_queue_count != 0 {
                                 endpoint.tx_queue_read =
                                     (endpoint.tx_queue_read + 1) % config.queue_packets;
@@ -809,8 +828,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                     } else {
                         let config = endpoint.config.unwrap();
                         let bulk = config.info.ep_type == EndpointType::Bulk;
+                        let bulk_ring = bulk && config.queue_packets > 1;
                         let iso = config.info.ep_type == EndpointType::Isochronous;
-                        if bulk {
+                        if bulk_ring {
                             // Keep OUT at NAK until the completed slot is queued and
                             // the next free DMA slot has been installed.
                             ctrl.modify(|value| *value = (*value & !0x03) | NAK | PRESERVE_FLAGS);
@@ -835,6 +855,22 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                                 ctrl.modify(|value| {
                                     *value = (*value & !0x03) | ACK | PRESERVE_FLAGS
                                 });
+                            }
+                        } else if bulk {
+                            // Single-buffer bulk OUT: close reception before clearing DONE,
+                            // so the single DMA buffer cannot be reused between writes.
+                            ctrl.modify(|value| *value = (*value & !0x03) | NAK | PRESERVE_FLAGS);
+                            ctrl.modify(|value| *value &= !DONE);
+                            if control & 0x10 != 0 {
+                                let length = regs.rx_length(index).read();
+                                if endpoint.rx_ready || length > config.buffer.size {
+                                    endpoint.overflow = true;
+                                } else {
+                                    endpoint.rx_length = length;
+                                    endpoint.rx_ready = true;
+                                }
+                            } else if !endpoint.rx_ready && !endpoint.overflow {
+                                ctrl.modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
                             }
                         } else if control & 0x10 != 0 || iso {
                             endpoint.rx_length = regs.rx_length(index).read();

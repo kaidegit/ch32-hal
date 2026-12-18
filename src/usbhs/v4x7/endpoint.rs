@@ -74,57 +74,42 @@ pub(super) async fn read_packet<T: Instance>(
     let mut generation = expected_generation;
     poll_fn(|context| {
         T::state().endpoint_wakers[slot(index, false)].register(context.waker());
-        T::state().inner.lock(|inner| {
+        let ring_slot = T::state().inner.lock(|inner| {
             let mut inner = inner.borrow_mut();
             if !inner.powered {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             let endpoint = &mut inner.endpoints[slot(index, false)];
             let expected = *generation.get_or_insert(endpoint.generation);
             if !endpoint.enabled || endpoint.stalled || expected != endpoint.generation {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             let regs = Registers(T::REGS);
             if index == 0 && regs.control(0, false).read() & 0x88 == 0x88 {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             if endpoint.overflow {
                 endpoint.overflow = false;
-                return Poll::Ready(Err(EndpointError::BufferOverflow));
+                return Err(Poll::Ready(Err(EndpointError::BufferOverflow)));
             }
             let config = endpoint.config.unwrap();
             let bulk = index > 0 && config.info.ep_type == embassy_usb_driver::EndpointType::Bulk;
-            if bulk {
+            if bulk && config.queue_packets > 1 {
                 if endpoint.rx_queue_count == 0 {
                     regs.control(index, false)
                         .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
-                    return Poll::Pending;
+                    return Err(Poll::Pending);
                 }
                 let packet = endpoint.rx_queue_read;
                 let length = usize::from(endpoint.rx_queue_lengths[usize::from(packet)]);
-                let result = if length > buffer.len() || length > usize::from(config.buffer.size) {
-                    Err(EndpointError::BufferOverflow)
-                } else {
-                    unsafe { config.packet_buffer(packet).read(&mut buffer[..length]) };
-                    Ok(length)
-                };
-                endpoint.rx_queue_read = (packet + 1) % config.queue_packets;
-                let was_full = endpoint.rx_queue_count == config.queue_packets;
-                endpoint.rx_queue_count -= 1;
-                if was_full {
-                    regs.dma(index, false)
-                        .write_value(config.packet_buffer(endpoint.rx_queue_write).address as u32);
-                    regs.control(index, false)
-                        .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
-                }
-                return Poll::Ready(result);
+                return Ok((packet, length, expected, config));
             }
             if !endpoint.rx_ready {
                 // Preserve hardware TOG and the write-zero-to-clear status flags.
                 // Only RES changes when the consumer re-arms the OUT endpoint.
                 regs.control(index, false)
                     .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
-                return Poll::Pending;
+                return Err(Poll::Pending);
             }
             let length = usize::from(endpoint.rx_length);
             endpoint.rx_ready = false;
@@ -139,6 +124,43 @@ pub(super) async fn read_packet<T: Instance>(
                 regs.control(index, false).modify(|value| {
                     *value = (*value & 0x0c) | if index == 0 { NAK } else { ACK } | PRESERVE_FLAGS;
                 });
+            }
+            Err(Poll::Ready(result))
+        });
+
+        let (packet, length, expected, config) = match ring_slot {
+            Ok(ring_slot) => ring_slot,
+            Err(poll) => return poll,
+        };
+
+        // Copy outside the critical section so USBHS interrupts can rotate DMA
+        // slots without waiting on a 512-byte memory copy. `rx_queue_count` has
+        // not been decremented yet, so the ISR cannot reuse `packet`.
+        let result = if length > buffer.len() || length > usize::from(config.buffer.size) {
+            Err(EndpointError::BufferOverflow)
+        } else {
+            unsafe { config.packet_buffer(packet).read(&mut buffer[..length]) };
+            Ok(length)
+        };
+
+        T::state().inner.lock(|inner| {
+            let mut inner = inner.borrow_mut();
+            if !inner.powered {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            let endpoint = &mut inner.endpoints[slot(index, false)];
+            if !endpoint.enabled || endpoint.stalled || expected != endpoint.generation {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            let regs = Registers(T::REGS);
+            endpoint.rx_queue_read = (packet + 1) % config.queue_packets;
+            let was_full = endpoint.rx_queue_count == config.queue_packets;
+            endpoint.rx_queue_count -= 1;
+            if was_full {
+                regs.dma(index, false)
+                    .write_value(config.packet_buffer(endpoint.rx_queue_write).address as u32);
+                regs.control(index, false)
+                    .modify(|value| *value = (*value & !0x03) | ACK | PRESERVE_FLAGS);
             }
             Poll::Ready(result)
         })
@@ -155,50 +177,41 @@ pub(super) async fn write_packet<T: Instance>(
     let mut submitted = false;
     poll_fn(|context| {
         T::state().endpoint_wakers[slot(index, true)].register(context.waker());
-        T::state().inner.lock(|inner| {
+        let ring_slot = T::state().inner.lock(|inner| {
             let mut inner = inner.borrow_mut();
             if !inner.powered {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             let endpoint = &mut inner.endpoints[slot(index, true)];
             let expected = *generation.get_or_insert(endpoint.generation);
             if !endpoint.enabled || endpoint.stalled || expected != endpoint.generation {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             let regs = Registers(T::REGS);
             if index == 0 && regs.control(0, false).read() & 0x88 == 0x88 {
-                return Poll::Ready(Err(EndpointError::Disabled));
+                return Err(Poll::Ready(Err(EndpointError::Disabled)));
             }
             if endpoint.overflow {
                 endpoint.overflow = false;
-                return Poll::Ready(Err(EndpointError::BufferOverflow));
+                return Err(Poll::Ready(Err(EndpointError::BufferOverflow)));
             }
             let config = endpoint.config.unwrap();
             let bulk = index > 0 && config.info.ep_type == embassy_usb_driver::EndpointType::Bulk;
-            if bulk {
+            if bulk && config.queue_packets > 1 {
+                if buffer.len() > usize::from(config.info.max_packet_size) {
+                    return Err(Poll::Ready(Err(EndpointError::BufferOverflow)));
+                }
                 if endpoint.tx_queue_count == config.queue_packets {
-                    return Poll::Pending;
+                    return Err(Poll::Pending);
                 }
-                let packet = endpoint.tx_queue_write;
-                unsafe { config.packet_buffer(packet).write(buffer) };
-                endpoint.tx_queue_lengths[usize::from(packet)] = buffer.len() as u16;
-                endpoint.tx_queue_write = (packet + 1) % config.queue_packets;
-                endpoint.tx_queue_count += 1;
-                if endpoint.tx_queue_count == 1 {
-                    regs.dma(index, true)
-                        .write_value(config.packet_buffer(packet).address as u32);
-                    regs.tx_length(index).write_value(buffer.len() as u16);
-                    regs.control(index, true)
-                        .modify(|value| *value = (*value & 0x0c) | ACK | PRESERVE_FLAGS);
-                }
-                return Poll::Ready(Ok(()));
+                return Ok((endpoint.tx_queue_write, expected, config));
             }
             if !submitted {
                 if endpoint.tx_busy {
-                    return Poll::Pending;
+                    return Err(Poll::Pending);
                 }
                 if buffer.len() > usize::from(config.info.max_packet_size) {
-                    return Poll::Ready(Err(EndpointError::BufferOverflow));
+                    return Err(Poll::Ready(Err(EndpointError::BufferOverflow)));
                 }
                 unsafe { config.buffer.write(buffer) };
                 endpoint.tx_done = false;
@@ -210,10 +223,42 @@ pub(super) async fn write_packet<T: Instance>(
             }
             if endpoint.tx_done {
                 endpoint.tx_done = false;
-                Poll::Ready(Ok(()))
+                Err(Poll::Ready(Ok(())))
             } else {
-                Poll::Pending
+                Err(Poll::Pending)
             }
+        });
+
+        let (packet, expected, config) = match ring_slot {
+            Ok(ring_slot) => ring_slot,
+            Err(poll) => return poll,
+        };
+
+        // Copy outside the critical section; the ISR only touches `tx_queue_read`
+        // and `tx_queue_count`, so `packet` is invisible to hardware until below.
+        unsafe { config.packet_buffer(packet).write(buffer) };
+
+        T::state().inner.lock(|inner| {
+            let mut inner = inner.borrow_mut();
+            if !inner.powered {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            let endpoint = &mut inner.endpoints[slot(index, true)];
+            if !endpoint.enabled || endpoint.stalled || expected != endpoint.generation {
+                return Poll::Ready(Err(EndpointError::Disabled));
+            }
+            let regs = Registers(T::REGS);
+            endpoint.tx_queue_lengths[usize::from(packet)] = buffer.len() as u16;
+            endpoint.tx_queue_write = (packet + 1) % config.queue_packets;
+            endpoint.tx_queue_count += 1;
+            if endpoint.tx_queue_count == 1 {
+                regs.dma(index, true)
+                    .write_value(config.packet_buffer(packet).address as u32);
+                regs.tx_length(index).write_value(buffer.len() as u16);
+                regs.control(index, true)
+                    .modify(|value| *value = (*value & 0x0c) | ACK | PRESERVE_FLAGS);
+            }
+            Poll::Ready(Ok(()))
         })
     })
     .await
